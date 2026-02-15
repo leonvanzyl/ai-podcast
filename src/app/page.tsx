@@ -3,102 +3,156 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DialogueInput } from '@/types';
 
+function audioBufferToWav(buffer: AudioBuffer): Blob {
+  const numChannels = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const format = 1; // PCM
+  const bitsPerSample = 16;
+  const bytesPerSample = bitsPerSample / 8;
+  const blockAlign = numChannels * bytesPerSample;
+  const dataLength = buffer.length * blockAlign;
+  const headerLength = 44;
+  const arrayBuffer = new ArrayBuffer(headerLength + dataLength);
+  const view = new DataView(arrayBuffer);
+
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + dataLength, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, format, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeString(36, 'data');
+  view.setUint32(40, dataLength, true);
+
+  let offset = 44;
+  for (let i = 0; i < buffer.length; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const sample = Math.max(-1, Math.min(1, buffer.getChannelData(ch)[i]));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true);
+      offset += 2;
+    }
+  }
+
+  return new Blob([arrayBuffer], { type: 'audio/wav' });
+}
+
+type PodcastStyle = 'short' | 'medium' | 'long';
+
+const STYLE_OPTIONS: { value: PodcastStyle; label: string; desc: string }[] = [
+  { value: 'short', label: 'Court', desc: '3-5 min — essentiel' },
+  { value: 'medium', label: 'Moyen', desc: '10-15 min — pédagogique' },
+  { value: 'long', label: 'Long', desc: '30-35 min — approfondi' },
+];
+
 export default function Home() {
-  // Default URL per request
   const [url, setUrl] = useState('https://openai.com/index/introducing-gpt-5/');
-  const [isLoading, setIsLoading] = useState(false);
+  const [podcastStyle, setPodcastStyle] = useState<PodcastStyle>('short');
+
+  // Step states
+  const [isScraping, setIsScraping] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
   const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
-  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+
+  // Data
+  const [scrapedContent, setScrapedContent] = useState<{ content: string; title: string } | null>(null);
   const [conversation, setConversation] = useState<Array<{ speaker: string; text: string }> | null>(null);
   const [isConversationComplete, setIsConversationComplete] = useState(false);
-  const [scrapedContent, setScrapedContent] = useState<{ content: string; title: string } | null>(null);
-  const [hasRequestedAudio, setHasRequestedAudio] = useState(false);
   const [conversationTurns, setConversationTurns] = useState(0);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+
+  // UI
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const prevTurnsRef = useRef(0);
   const [newStartIndex, setNewStartIndex] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
 
   const voices = useMemo(() => [
-    { id: 'exsUS4vynmxd379XN4yO', name: 'Blondie' },
-    { id: 'NNl6r8mD7vthiJatiJt1', name: 'Bradford' },
+    { id: 'RILOU7YmBhvwJGDGjNmP', name: 'Sophie' },
+    { id: 'NNl6r8mD7vthiJatiJt1', name: 'Marc' },
   ], []);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  // Step 1: Scrape
+  const handleScrape = async (e: React.FormEvent) => {
     e.preventDefault();
-    
     if (!url.trim()) return;
 
-    setIsLoading(true);
-    setAudioUrl(null);
-    setConversation(null);
-    setIsConversationComplete(false);
-    setScrapedContent(null);
-    setHasRequestedAudio(false);
-    setConversationTurns(0);
-    
+    setIsScraping(true);
     try {
-      // Step 1: Scrape the URL
-      const scrapeResponse = await fetch('/api/scrape', {
+      const res = await fetch('/api/scrape', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
       });
 
-      if (!scrapeResponse.ok) {
-        const errorData = await scrapeResponse.json();
-        throw new Error(errorData.error || 'Failed to scrape URL');
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Échec de l\'extraction');
       }
 
-      const scrapeData = await scrapeResponse.json();
-      setScrapedContent(scrapeData);
+      setScrapedContent(await res.json());
+    } catch (error) {
+      alert(`Erreur : ${error instanceof Error ? error.message : 'Erreur inconnue'}`);
+    } finally {
+      setIsScraping(false);
+    }
+  };
 
-      // Step 2: Generate podcast conversation with streaming
-      const podcastResponse = await fetch('/api/generate-podcast', {
+  // Step 2: Generate conversation
+  const handleGenerateConversation = async () => {
+    if (!scrapedContent) return;
+
+    setIsGenerating(true);
+    setConversation(null);
+    setIsConversationComplete(false);
+    setConversationTurns(0);
+    setAudioUrl(null);
+    prevTurnsRef.current = 0;
+
+    try {
+      const res = await fetch('/api/generate-podcast', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ 
-          content: scrapeData.content, 
-          title: scrapeData.title 
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: scrapedContent.content,
+          title: scrapedContent.title,
+          style: podcastStyle,
         }),
       });
 
-      if (!podcastResponse.ok) {
-        const errorData = await podcastResponse.json();
-        throw new Error(errorData.error || 'Failed to generate podcast');
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Échec de la génération');
       }
 
-      // Handle streaming response
-      const reader = podcastResponse.body?.getReader();
+      const reader = res.body?.getReader();
       const decoder = new TextDecoder();
-      
-      if (!reader) {
-        throw new Error('No response stream available');
-      }
+
+      if (!reader) throw new Error('Pas de flux disponible');
 
       let buffer = '';
-      
+
       while (true) {
         const { done, value } = await reader.read();
-        
         if (done) break;
-        
+
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
-        
-        // Keep the last incomplete line in the buffer
         buffer = lines.pop() || '';
-        
-        // Process complete lines
+
         for (const line of lines) {
           if (line.trim()) {
             try {
               const update = JSON.parse(line);
-              
               if (update.type === 'partial' && update.data?.conversation) {
                 setConversation(update.data.conversation);
                 setConversationTurns(Array.isArray(update.data.conversation) ? update.data.conversation.length : 0);
@@ -107,124 +161,72 @@ export default function Home() {
                 setIsConversationComplete(true);
                 setConversationTurns(Array.isArray(update.data.conversation) ? update.data.conversation.length : 0);
               } else if (update.type === 'error') {
-                throw new Error(update.error || 'Streaming error');
+                throw new Error(update.error || 'Erreur de streaming');
               }
             } catch (parseError) {
-              console.error('Error parsing streaming response:', parseError);
+              console.error('Erreur de parsing:', parseError);
             }
           }
         }
       }
-      
     } catch (error) {
-      console.error('Error generating podcast:', error);
-      alert(`Error: ${error instanceof Error ? error.message : 'Something went wrong'}`);
+      alert(`Erreur : ${error instanceof Error ? error.message : 'Erreur inconnue'}`);
     } finally {
-      setIsLoading(false);
+      setIsGenerating(false);
     }
   };
 
+  // Step 3: Generate audio
   const handleGenerateAudio = useCallback(async () => {
-    if (!conversation || !isConversationComplete) return;
+    if (!conversation || conversation.length === 0) return;
 
     setIsGeneratingAudio(true);
-    
+
     try {
-      const dialogueInputs: DialogueInput[] = conversation.map((item: { speaker: string; text: string }) => ({
+      const dialogueInputs: DialogueInput[] = conversation.map((item) => ({
         text: item.text,
-        voiceId: item.speaker === 'Speaker1' ? voices[0].id : voices[1].id
+        voiceId: item.speaker === 'Speaker1' ? voices[0].id : voices[1].id,
       }));
 
-      const audioResponse = await fetch('/api/text-to-speech', {
+      const res = await fetch('/api/text-to-speech', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ inputs: dialogueInputs }),
       });
 
-      if (!audioResponse.ok) {
-        const errorData = await audioResponse.json();
-        throw new Error(errorData.error || 'Failed to generate audio');
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Échec de la synthèse audio');
       }
 
-      const audioData = await audioResponse.json();
-      
-      // Revoke previous audio URL to free memory (if it was a blob URL)
+      const data = await res.json();
+
       if (audioUrl) {
         try { URL.revokeObjectURL(audioUrl); } catch {}
       }
-      
-      setAudioUrl(audioData.audioBase64);
+
+      setAudioUrl(data.audioBase64);
     } catch (error) {
-      console.error('Error generating audio:', error);
-      alert(`Error: ${error instanceof Error ? error.message : 'Something went wrong'}`);
+      alert(`Erreur : ${error instanceof Error ? error.message : 'Erreur inconnue'}`);
     } finally {
       setIsGeneratingAudio(false);
     }
-  }, [conversation, isConversationComplete, voices, audioUrl]);
+  }, [conversation, voices, audioUrl]);
+
+  // Edit conversation turn
+  const updateTurnText = (index: number, newText: string) => {
+    if (!conversation) return;
+    const updated = [...conversation];
+    updated[index] = { ...updated[index], text: newText };
+    setConversation(updated);
+    setAudioUrl(null); // Invalidate audio when text changes
+  };
 
   const getSpeakerName = (speaker: string) => {
     return speaker === 'Speaker1' ? voices[0].name : voices[1].name;
   };
 
-  // Automatically start generating audio when conversation is complete
-  useEffect(() => {
-    if (isConversationComplete && conversation && !isGeneratingAudio && !audioUrl && !hasRequestedAudio) {
-      setHasRequestedAudio(true);
-      // Fire and forget; internal state handles progress and errors
-      void handleGenerateAudio();
-    }
-  }, [isConversationComplete, conversation, isGeneratingAudio, audioUrl, hasRequestedAudio, handleGenerateAudio]);
-
-  // Agentic progress steps
-  type StepStatus = 'pending' | 'in_progress' | 'complete';
-  const steps = useMemo(() => {
-    const hasScraped = !!scrapedContent;
-    const hasConversation = !!conversation;
-    const convoDone = isConversationComplete;
-    const hasAudio = !!audioUrl;
-
-    const scrapeStatus: StepStatus = isLoading && !hasScraped ? 'in_progress' : hasScraped ? 'complete' : 'pending';
-    const convoStatus: StepStatus = hasConversation && !convoDone ? 'in_progress' : convoDone ? 'complete' : hasScraped ? 'pending' : 'pending';
-    const audioStatus: StepStatus = isGeneratingAudio ? 'in_progress' : hasAudio ? 'complete' : convoDone ? 'pending' : 'pending';
-    const doneStatus: StepStatus = hasAudio ? 'complete' : 'pending';
-
-    return [
-      { key: 'scrape', label: 'Scrape Source', status: scrapeStatus as StepStatus },
-      { key: 'conversation', label: 'Generate Conversation', status: convoStatus as StepStatus },
-      { key: 'audio', label: 'Generate Audio', status: audioStatus as StepStatus },
-      { key: 'done', label: 'Ready', status: doneStatus as StepStatus },
-    ];
-  }, [scrapedContent, conversation, isConversationComplete, isGeneratingAudio, audioUrl, isLoading]);
-
-  const currentAction = useMemo(() => {
-    const inProgress = steps.find((s) => s.status === 'in_progress');
-    if (inProgress) {
-      if (inProgress.key === 'conversation') {
-        return `Streaming conversation (${conversationTurns} turns)`;
-      }
-      if (inProgress.key === 'audio') {
-        return 'Calling TTS and composing audio';
-      }
-      return inProgress.label;
-    }
-    if (audioUrl) return isPlaying ? 'Playing podcast' : 'Podcast ready';
-    if (isLoading) return 'Starting…';
-    return 'Awaiting URL';
-  }, [steps, audioUrl, isLoading, conversationTurns, isPlaying]);
-
-  const nextSteps = useMemo(() => {
-    const firstPendingIdx = steps.findIndex((s) => s.status !== 'complete');
-    if (firstPendingIdx === -1) return [] as string[];
-    const labels = steps.slice(firstPendingIdx).map((s) => s.label);
-    // If something is in progress, include remaining after it
-    const inProgressIdx = steps.findIndex((s) => s.status === 'in_progress');
-    if (inProgressIdx >= 0) return steps.slice(inProgressIdx + 1).map((s) => s.label);
-    return labels;
-  }, [steps]);
-
-  // Track boundaries for animating newly streamed items
+  // Track new streamed items for animation
   useEffect(() => {
     if (conversationTurns > prevTurnsRef.current) {
       setNewStartIndex(prevTurnsRef.current);
@@ -235,7 +237,7 @@ export default function Home() {
     }
   }, [conversationTurns]);
 
-  // Simple SVG avatar for each speaker (gradient + initial)
+  // Avatar
   const Avatar = ({ name, tone }: { name: string; tone: 'left' | 'right' }) => {
     const initial = (name || '?').slice(0, 1).toUpperCase();
     const gradId = `grad-${tone}`;
@@ -255,22 +257,19 @@ export default function Home() {
     );
   };
 
-  // Audio controls logic
+  // Audio controls
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    // When a new audio URL arrives, ensure we reset play state and load it
     setIsPlaying(false);
     try { el.pause(); } catch {}
     el.currentTime = 0;
-    // src bound in JSX; calling load helps reset metadata
     try { el.load(); } catch {}
   }, [audioUrl]);
 
   const togglePlay = async () => {
     const el = audioRef.current;
-    if (!el) return;
-    if (!audioUrl) return;
+    if (!el || !audioUrl) return;
     try {
       if (el.paused) {
         await el.play();
@@ -286,17 +285,68 @@ export default function Home() {
 
   const restartAudio = () => {
     const el = audioRef.current;
-    if (!el) return;
-    if (!audioUrl) return;
+    if (!el || !audioUrl) return;
     try {
       el.currentTime = 0;
-      if (!el.paused) {
-        el.play();
-      }
+      if (!el.paused) el.play();
     } catch (e) {
       console.error('Audio restart error', e);
     }
   };
+
+  // Download helpers
+  const downloadAs = useCallback(async (format: 'mp3' | 'wav') => {
+    if (!audioUrl) return;
+
+    // Extract base64 data
+    const base64Data = audioUrl.replace(/^data:audio\/\w+;base64,/, '');
+    const rawBytes = Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
+
+    let blob: Blob;
+    if (format === 'mp3') {
+      blob = new Blob([rawBytes], { type: 'audio/mpeg' });
+    } else {
+      // Convert raw PCM/MP3 bytes to WAV wrapper
+      const audioCtx = new AudioContext();
+      const arrayBuffer = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+      const wavBlob = audioBufferToWav(audioBuffer);
+      blob = wavBlob;
+      audioCtx.close();
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `podcast-${new Date().toISOString().slice(0, 10)}.${format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [audioUrl]);
+
+  // Character count
+  const totalChars = useMemo(() => {
+    if (!conversation) return 0;
+    return conversation.reduce((sum, item) => sum + (item.text?.length ?? 0), 0);
+  }, [conversation]);
+
+  // Progress steps
+  type StepStatus = 'pending' | 'in_progress' | 'complete';
+  const steps = useMemo(() => {
+    const hasScraped = !!scrapedContent;
+    const hasConversation = !!conversation && conversation.length > 0;
+    const convoDone = isConversationComplete;
+    const hasAudio = !!audioUrl;
+
+    const scrapeStatus: StepStatus = isScraping ? 'in_progress' : hasScraped ? 'complete' : 'pending';
+    const convoStatus: StepStatus = isGenerating ? 'in_progress' : convoDone ? 'complete' : hasConversation ? 'in_progress' : 'pending';
+    const audioStatus: StepStatus = isGeneratingAudio ? 'in_progress' : hasAudio ? 'complete' : 'pending';
+
+    return [
+      { key: 'scrape', label: 'Extraction', status: scrapeStatus },
+      { key: 'conversation', label: 'Dialogue', status: convoStatus },
+      { key: 'audio', label: 'Audio', status: audioStatus },
+    ];
+  }, [scrapedContent, conversation, isConversationComplete, isGeneratingAudio, audioUrl, isScraping, isGenerating]);
 
   return (
     <div className="relative font-sans min-h-screen p-6 lg:p-8 overflow-hidden bg-gradient-to-br from-indigo-50 via-white to-pink-50 dark:from-slate-900 dark:via-slate-950 dark:to-black">
@@ -306,34 +356,18 @@ export default function Home() {
 
       <div className="relative max-w-7xl mx-auto w-full">
         <h1 className="text-3xl font-bold text-center mb-6 text-gray-900 dark:text-white">
-          <span className="bg-clip-text text-transparent bg-gradient-to-r from-indigo-500 via-fuchsia-500 to-rose-500">AI Podcast Generator</span>
+          <span className="bg-clip-text text-transparent bg-gradient-to-r from-indigo-500 via-fuchsia-500 to-rose-500">Générateur de Podcast IA</span>
         </h1>
 
-        {/* Agentic progress header */}
+        {/* Progress bar */}
         <div className="mb-6 rounded-xl border border-white/30 dark:border-white/10 bg-white/60 dark:bg-white/5 backdrop-blur-xl shadow-lg p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-sm text-gray-700 dark:text-gray-300">
-              <span className="font-semibold">Agent status:</span> {currentAction}
-            </div>
-            {nextSteps.length > 0 && (
-              <div className="text-xs text-gray-500 dark:text-gray-400">
-                Next: {nextSteps.join(' -> ')}
-              </div>
-            )}
-          </div>
-          <div className="mt-3 grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             {steps.map((s, i) => (
               <div key={s.key} className="flex items-center gap-2">
-                {s.status === 'complete' && (
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-green-500" />
-                )}
-                {s.status === 'in_progress' && (
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-blue-500 animate-pulse" />
-                )}
-                {s.status === 'pending' && (
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-gray-300 dark:bg-gray-600" />
-                )}
-                <span className={`text-xs ${s.status === 'in_progress' ? 'text-blue-600 dark:text-blue-400' : 'text-gray-700 dark:text-gray-300'}`}>
+                {s.status === 'complete' && <span className="inline-block h-2.5 w-2.5 rounded-full bg-green-500" />}
+                {s.status === 'in_progress' && <span className="inline-block h-2.5 w-2.5 rounded-full bg-blue-500 animate-pulse" />}
+                {s.status === 'pending' && <span className="inline-block h-2.5 w-2.5 rounded-full bg-gray-300 dark:bg-gray-600" />}
+                <span className={`text-xs ${s.status === 'in_progress' ? 'text-blue-600 dark:text-blue-400 font-medium' : 'text-gray-700 dark:text-gray-300'}`}>
                   {i + 1}. {s.label}
                 </span>
               </div>
@@ -343,37 +377,34 @@ export default function Home() {
 
         {/* Three-column workspace */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left: Source */}
+
+          {/* Left: Source + Style */}
           <div className="lg:col-span-3 rounded-xl border border-white/30 dark:border-white/10 bg-white/60 dark:bg-white/5 backdrop-blur-xl shadow-lg p-4 flex flex-col gap-4">
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Source</h2>
-            <form onSubmit={handleSubmit} className="space-y-3">
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
-                URL to convert
-              </label>
+            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">1. Source</h2>
+            <form onSubmit={handleScrape} className="space-y-3">
               <input
                 type="url"
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
-                className="w-full px-3 py-2 rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-white/70 dark:bg-white/10 border border-white/40 dark:border-white/10 text-gray-900 dark:text-white placeholder:text-gray-400 dark:placeholder:text-gray-500"
+                className="w-full px-3 py-2 rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white/70 dark:bg-white/10 border border-white/40 dark:border-white/10 text-gray-900 dark:text-white placeholder:text-gray-400 text-sm"
                 placeholder="https://example.com/article"
-                disabled={isLoading}
+                disabled={isScraping}
                 required
               />
               <button
                 type="submit"
-                disabled={isLoading || !url.trim()}
-                className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 text-white py-2.5 px-4 rounded-md font-medium hover:from-blue-500 hover:to-indigo-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:bg-gray-400 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2 shadow-md"
+                disabled={isScraping || !url.trim()}
+                className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 text-white py-2 px-4 rounded-md font-medium hover:from-blue-500 hover:to-indigo-500 disabled:bg-gray-400 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2 shadow-md text-sm"
               >
-                {isLoading && (
-                  <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
-                )}
-                {isLoading ? 'Generating Conversation…' : 'Generate Conversation'}
+                {isScraping && <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />}
+                {isScraping ? 'Extraction…' : 'Extraire le contenu'}
               </button>
             </form>
 
-            <div className="pt-2 border-t border-gray-100 dark:border-gray-700">
-              <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-2">Scraped Preview</h3>
-              {scrapedContent ? (
+            {/* Content preview */}
+            {scrapedContent && (
+              <div className="pt-2 border-t border-gray-100 dark:border-gray-700">
+                <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-2">Contenu extrait</h3>
                 <div className="bg-white/60 dark:bg-white/5 p-3 rounded border border-white/40 dark:border-white/10 backdrop-blur">
                   <div className="text-sm font-medium text-gray-900 dark:text-white mb-1 truncate">
                     {scrapedContent.title}
@@ -381,77 +412,145 @@ export default function Home() {
                   <p className="text-xs text-gray-700 dark:text-gray-300 line-clamp-4">
                     {scrapedContent.content.substring(0, 400)}…
                   </p>
+                  <p className="text-xs text-gray-400 mt-1">{scrapedContent.content.length} caractères</p>
                 </div>
-              ) : (
-                <p className="text-xs text-gray-500 dark:text-gray-400">No source loaded yet.</p>
-              )}
+              </div>
+            )}
+
+            {/* Style selector */}
+            <div className="pt-2 border-t border-gray-100 dark:border-gray-700">
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-2">Style du podcast</h3>
+              <div className="space-y-2">
+                {STYLE_OPTIONS.map((opt) => (
+                  <label
+                    key={opt.value}
+                    className={`flex items-start gap-2 p-2 rounded-md cursor-pointer border transition-colors ${
+                      podcastStyle === opt.value
+                        ? 'border-blue-500 bg-blue-50 dark:bg-blue-900/20'
+                        : 'border-transparent hover:bg-gray-50 dark:hover:bg-white/5'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="podcastStyle"
+                      value={opt.value}
+                      checked={podcastStyle === opt.value}
+                      onChange={(e) => setPodcastStyle(e.target.value as PodcastStyle)}
+                      className="mt-0.5"
+                    />
+                    <div>
+                      <div className="text-sm font-medium text-gray-900 dark:text-white">{opt.label}</div>
+                      <div className="text-xs text-gray-500 dark:text-gray-400">{opt.desc}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
             </div>
           </div>
 
           {/* Middle: Conversation */}
           <div className="lg:col-span-6 rounded-xl border border-white/30 dark:border-white/10 bg-white/60 dark:bg-white/5 backdrop-blur-xl shadow-lg p-4 flex flex-col">
             <div className="flex items-center justify-between mb-2">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Conversation</h2>
-              {!isConversationComplete && conversation && (
-                <span className="text-xs text-blue-600 dark:text-blue-400">Streaming…</span>
-              )}
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">2. Dialogue</h2>
+              <div className="flex items-center gap-2">
+                {conversation && (
+                  <span className="text-xs text-gray-500 dark:text-gray-400">
+                    {conversationTurns} échanges · {totalChars} car.
+                  </span>
+                )}
+                {isGenerating && <span className="text-xs text-blue-600 dark:text-blue-400">En cours…</span>}
+              </div>
             </div>
+
+            {/* Generate button */}
+            <button
+              onClick={handleGenerateConversation}
+              disabled={!scrapedContent || isGenerating}
+              className="mb-3 w-full bg-gradient-to-r from-fuchsia-600 to-purple-600 text-white py-2 px-4 rounded-md font-medium hover:from-fuchsia-500 hover:to-purple-500 disabled:bg-gray-400 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2 shadow-md text-sm"
+            >
+              {isGenerating && <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />}
+              {isGenerating ? `Génération… (${conversationTurns} échanges)` : 'Générer le dialogue'}
+            </button>
+
+            {/* Conversation display */}
             <div className="bg-white/40 dark:bg-white/5 rounded p-4 space-y-3 flex-1 min-h-[240px] max-h-[520px] overflow-y-auto border border-white/30 dark:border-white/10 backdrop-blur">
-              {conversation ? (
+              {conversation && conversation.length > 0 ? (
                 conversation.map((item, index) => {
                   const left = item.speaker === 'Speaker1';
                   const isNew = index >= newStartIndex;
+                  const isEditing = editingIndex === index;
                   return (
                     <div key={index} className={`flex gap-3 ${left ? 'justify-start' : 'justify-end'}`}>
                       {left && <div className="mt-0.5"><Avatar name={getSpeakerName(item.speaker)} tone="left" /></div>}
-                      <div className={`max-w-[85%] rounded-2xl px-4 py-3 shadow-md border backdrop-blur-md transition-all ${isNew ? 'animate-fade-in-up' : ''} ${left ? 'bg-white/80 border-white/50 text-gray-900' : 'bg-blue-600/90 border-white/30 text-white'}`}>
-                        <div className={`text-xs mb-1 ${left ? 'text-blue-700' : 'text-white/80'}`}>{getSpeakerName(item.speaker)}</div>
-                        <div className="text-sm leading-relaxed whitespace-pre-wrap">{item.text}</div>
+                      <div
+                        className={`max-w-[85%] rounded-2xl px-4 py-3 shadow-md border backdrop-blur-md transition-all ${isNew && !isEditing ? 'animate-fade-in-up' : ''} ${left ? 'bg-white/80 border-white/50 text-gray-900' : 'bg-blue-600/90 border-white/30 text-white'}`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className={`text-xs ${left ? 'text-blue-700' : 'text-white/80'}`}>{getSpeakerName(item.speaker)}</div>
+                          {isConversationComplete && !isGenerating && (
+                            <button
+                              onClick={() => setEditingIndex(isEditing ? null : index)}
+                              className={`text-xs opacity-60 hover:opacity-100 transition-opacity ${left ? 'text-gray-500' : 'text-white/70'}`}
+                              title={isEditing ? 'Fermer' : 'Modifier'}
+                            >
+                              {isEditing ? '✓' : '✎'}
+                            </button>
+                          )}
+                        </div>
+                        {isEditing ? (
+                          <textarea
+                            value={item.text}
+                            onChange={(e) => updateTurnText(index, e.target.value)}
+                            className={`w-full text-sm leading-relaxed bg-transparent border-0 outline-none resize-y min-h-[60px] ${left ? 'text-gray-900' : 'text-white placeholder:text-white/50'}`}
+                            rows={3}
+                          />
+                        ) : (
+                          <div className="text-sm leading-relaxed whitespace-pre-wrap">{item.text ?? ''}</div>
+                        )}
                       </div>
                       {!left && <div className="mt-0.5"><Avatar name={getSpeakerName(item.speaker)} tone="right" /></div>}
                     </div>
                   );
                 })
               ) : (
-                <div className="text-sm text-gray-500 dark:text-gray-400">No conversation yet. Generate to start streaming.</div>
+                <div className="text-sm text-gray-500 dark:text-gray-400">
+                  {scrapedContent
+                    ? 'Contenu prêt. Sélectionnez un style et générez le dialogue.'
+                    : 'Extrayez d\'abord le contenu d\'une URL.'}
+                </div>
               )}
             </div>
           </div>
 
-          {/* Right: Audio + Agent details */}
+          {/* Right: Audio */}
           <div className="lg:col-span-3 flex flex-col gap-4">
             <div className="rounded-xl border border-white/30 dark:border-white/10 bg-white/60 dark:bg-white/5 backdrop-blur-xl shadow-lg p-4">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-2">Audio</h2>
-              <div className="text-xs text-gray-500 dark:text-gray-400 mb-3">
-                {isConversationComplete && !audioUrl && (
-                  <span>Generating audio from {conversationTurns} turns…</span>
-                )}
-                {!isConversationComplete && (
-                  <span>Waiting for conversation to finish…</span>
-                )}
-              </div>
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-2">3. Audio</h2>
+
+              {/* Generate audio button */}
+              <button
+                onClick={handleGenerateAudio}
+                disabled={!conversation || conversation.length === 0 || isGeneratingAudio || isGenerating}
+                className="w-full mb-3 bg-gradient-to-r from-emerald-600 to-teal-600 text-white py-2 px-4 rounded-md font-medium hover:from-emerald-500 hover:to-teal-500 disabled:bg-gray-400 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2 shadow-md text-sm"
+              >
+                {isGeneratingAudio && <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />}
+                {isGeneratingAudio ? 'Synthèse en cours…' : 'Générer l\'audio'}
+              </button>
+
               {audioUrl ? (
                 <div className="flex items-center justify-center gap-3 py-2">
                   <button
                     onClick={togglePlay}
-                    className={`relative inline-flex items-center justify-center h-16 w-16 rounded-full text-white shadow-xl transition transform hover:scale-[1.03] active:scale-95 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 ${
-                      isPlaying ? 'bg-gradient-to-br from-indigo-600 to-fuchsia-600' : 'bg-gradient-to-br from-indigo-600 to-fuchsia-600'
-                    }`}
+                    className="relative inline-flex items-center justify-center h-16 w-16 rounded-full text-white shadow-xl transition transform hover:scale-[1.03] active:scale-95 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 bg-gradient-to-br from-indigo-600 to-fuchsia-600"
                     aria-label={isPlaying ? 'Pause audio' : 'Play audio'}
-                    title={isPlaying ? 'Pause' : 'Play'}
                   >
-                    {!isPlaying && (
-                      <span className="absolute inset-0 rounded-full bg-indigo-500/30 blur-md pulse-ring" aria-hidden />
-                    )}
-                    <span className="relative text-2xl leading-none">
-                      {isPlaying ? '❚❚' : '▶'}
-                    </span>
+                    {!isPlaying && <span className="absolute inset-0 rounded-full bg-indigo-500/30 blur-md pulse-ring" aria-hidden />}
+                    <span className="relative text-2xl leading-none">{isPlaying ? '❚❚' : '▶'}</span>
                   </button>
                   <button
                     onClick={restartAudio}
-                    className="inline-flex items-center justify-center h-12 w-12 rounded-full text-white bg-gradient-to-br from-gray-600 to-gray-700 shadow-lg transition transform hover:scale-[1.03] active:scale-95 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500"
+                    className="inline-flex items-center justify-center h-12 w-12 rounded-full text-white bg-gradient-to-br from-gray-600 to-gray-700 shadow-lg transition transform hover:scale-[1.03] active:scale-95"
                     aria-label="Restart audio"
-                    title="Restart"
                   >
                     <span className="text-lg leading-none">↻</span>
                   </button>
@@ -464,23 +563,38 @@ export default function Home() {
                     onPause={() => setIsPlaying(false)}
                     onEnded={() => setIsPlaying(false)}
                   />
+                  {/* Download buttons */}
+                  <div className="flex gap-2 mt-3">
+                    <button
+                      onClick={() => downloadAs('mp3')}
+                      className="flex-1 bg-gradient-to-r from-gray-700 to-gray-800 text-white py-1.5 px-3 rounded-md text-xs font-medium hover:from-gray-600 hover:to-gray-700 transition-colors shadow"
+                    >
+                      MP3
+                    </button>
+                    <button
+                      onClick={() => downloadAs('wav')}
+                      className="flex-1 bg-gradient-to-r from-gray-700 to-gray-800 text-white py-1.5 px-3 rounded-md text-xs font-medium hover:from-gray-600 hover:to-gray-700 transition-colors shadow"
+                    >
+                      WAV
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="w-full h-24 bg-white/40 dark:bg-white/5 border border-white/30 dark:border-white/10 rounded flex items-center justify-center text-sm text-gray-500 dark:text-gray-400 backdrop-blur">
                   {isGeneratingAudio ? (
                     <div className="flex items-center gap-2">
                       <span className="inline-block h-3 w-3 rounded-full bg-blue-500 animate-pulse" />
-                      <span>Generating audio…</span>
+                      <span>Synthèse en cours…</span>
                     </div>
                   ) : (
-                    <span>No audio yet.</span>
+                    <span>Pas encore d&apos;audio.</span>
                   )}
                 </div>
               )}
             </div>
 
             <div className="rounded-xl border border-white/30 dark:border-white/10 bg-white/60 dark:bg-white/5 backdrop-blur-xl shadow-lg p-4">
-              <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-2">Voices</h3>
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-2">Voix</h3>
               <div className="text-xs text-gray-700 dark:text-gray-300 space-y-1">
                 <div>
                   <span className="font-medium text-blue-600 dark:text-blue-400">Speaker 1:</span> {voices[0].name}
